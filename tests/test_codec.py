@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import random
 import select
 import signal
 import shutil
@@ -11,9 +12,11 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 
 import predictive_tile_container as ptil
+from predictive_tile_container.__main__ import execute
 import oracle
 
 COMMAND = [sys.executable or shutil.which('python3', path=os.defpath + ':/usr/local/bin'), '-B', '-m', 'predictive_tile_container']
@@ -61,6 +64,291 @@ def single_record(mode, payload, raw):
 class ShortWriter(io.BytesIO):
     def write(self, data):
         return super().write(data[:3])
+
+
+def tile_pixels(tight, width, height, x, y, channels=3):
+    w, h = min(32, width-32*x), min(32, height-32*y)
+    row = width*channels
+    left = x*32*channels
+    return b''.join(tight[(32*y+i)*row+left:(32*y+i)*row+left+w*channels] for i in range(h))
+
+
+def positions_of(frame):
+    width, height = struct.unpack_from('<II', frame, 8)
+    columns, rows = (width+31)//32, (height+31)//32
+    start, _ = struct.unpack_from('<QI', frame, len(frame)-76)
+    result = {}
+    at = start
+    for y in range(rows):
+        at += 12
+        for x in range(columns):
+            _, offset, span = struct.unpack_from('<IQI', frame, at)
+            result[(x, y)] = (offset, span)
+            at += 16
+    return result
+
+
+class CountingReader:
+    """Reader wrapper recording sizes, ranges and totals; can short-read or hole a range."""
+    def __init__(self, stream, max_read=None, hole=None):
+        self.stream = stream
+        self.max_read = max_read
+        self.hole = hole
+        self.bytes = 0
+        self.sizes = []
+        self.ranges = []
+
+    def seekable(self):
+        return self.stream.seekable()
+
+    def seek(self, offset):
+        return self.stream.seek(offset)
+
+    def fileno(self):
+        return self.stream.fileno()
+
+    def read(self, amount):
+        if self.max_read is not None:
+            amount = min(amount, self.max_read)
+        pos = self.stream.tell()
+        if self.hole is not None and self.hole[0] <= pos < self.hole[1]:
+            data = b''
+        else:
+            data = self.stream.read(amount)
+        self.sizes.append(len(data))
+        self.ranges.append((pos, pos+len(data)))
+        self.bytes += len(data)
+        return data
+
+
+class ArchiveTests(unittest.TestCase):
+    def written(self, data):
+        file = tempfile.TemporaryFile()
+        file.write(data)
+        file.flush()
+        return file
+
+    def test_repeated_queries_match_single_reads(self):
+        with self.written(GOLDEN) as file:
+            with ptil.Archive(file) as archive:
+                self.assertEqual(archive.read_tile(0, 0), ptil.read_tile(file, 0, 0))
+                self.assertEqual(archive.read_tile(0, 0)[0], b'%')
+        image = matrix(35, 37, 3)
+        frame = oracle.frame(image)
+        with self.written(frame) as file:
+            with ptil.Archive(file) as archive:
+                self.assertEqual((archive.image.width, archive.image.height), (35, 37))
+                for y in range(2):
+                    for x in range(2):
+                        expected = ptil.read_tile(file, x, y)
+                        self.assertEqual(archive.read_tile(x, y), expected)
+                        self.assertEqual(archive.read_tile(x, y), expected)
+                        self.assertEqual(expected[0], tile_pixels(pixels(image), 35, 37, x, y))
+                for x, y in [(-1, 0), (0, -1), (2, 0), (0, 2), (0.5, 0), (0, None), (True, 0)]:
+                    with self.assertRaises(ptil.CodecError) as err:
+                        archive.read_tile(x, y)
+                    self.assertEqual((err.exception.category, err.exception.offset),
+                                     ('tile-coordinate', None))
+            with self.assertRaises(ptil.CodecError) as err:
+                archive.read_tile(0, 0)
+            self.assertEqual(err.exception.category, 'session-state')
+
+    def test_tile_errors_match_and_archive_recovers(self):
+        image = matrix(34, 3, 1)
+        frame = oracle.frame(image)
+        second = 20+17+struct.unpack_from('<I', frame, 29)[0]
+        cases = []
+        bad = bytearray(frame)
+        bad[second+13] ^= 1
+        cases.append((bytes(bad), (1, 0)))  # crc
+        bad = bytearray(frame)
+        bad[second+8] = 9
+        cases.append((bytes(bad), (1, 0)))  # predictor
+        bad = bytearray(frame)
+        struct.pack_into('<I', bad, second+9, 0)
+        cases.append((bytes(bad), (1, 0)))  # payload-length
+        bad = bytearray(frame)
+        bad[33] = 2
+        cases.append((bytes(bad), (0, 0)))  # packet-tag (tile (0,0) is mode 4)
+        for data, tile in cases:
+            with self.subTest(tile=tile), self.written(data) as file:
+                with self.assertRaises(ptil.CodecError) as err:
+                    ptil.read_tile(file, *tile)
+                expected = (err.exception.category, err.exception.offset)
+                with ptil.Archive(file) as archive:
+                    with self.assertRaises(ptil.CodecError) as err:
+                        archive.read_tile(*tile)
+                    self.assertEqual((err.exception.category, err.exception.offset), expected)
+                    other = (0, 0) if tile == (1, 0) else (1, 0)
+                    self.assertEqual(archive.read_tile(*other), ptil.read_tile(file, *other))
+                    with self.assertRaises(ptil.CodecError) as err:
+                        archive.read_tile(*tile)
+                    self.assertEqual((err.exception.category, err.exception.offset), expected)
+        for payload, category in [(b'\x02\x01', 'packet-tag'), (b'\1\1\0', 'literal-zero'),
+                                  (b'\0\1', 'tile-incomplete')]:
+            data = single_record(1, payload, bytes(4))
+            with self.subTest(category=category), self.written(data) as file:
+                with self.assertRaises(ptil.CodecError) as err:
+                    ptil.read_tile(file, 0, 0)
+                expected = (err.exception.category, err.exception.offset)
+                self.assertEqual(expected[0], category)
+                with self.assertRaises(ptil.CodecError) as err:
+                    ptil.Archive(file).read_tile(0, 0)
+                self.assertEqual((err.exception.category, err.exception.offset), expected)
+
+    def test_resigned_bad_index_delivers_nothing(self):
+        frame = bytearray(oracle.frame(matrix(33, 1, 1)))
+        start, _ = struct.unpack_from('<QI', frame, len(frame)-76)
+        cases = []
+        for offset, form, value in [(start+8, '<I', 31), (start+4, '<I', 1),
+                (start+12, '<I', 1), (start+16, '<Q', 24), (start+16, '<Q', 2**64-1),
+                (start+24, '<I', 2**32-1), (len(frame)-76, '<Q', 2**40)]:
+            bad = bytearray(frame)
+            struct.pack_into(form, bad, offset, value)
+            cases.append(bytes(bad))
+        for index, bad in enumerate(cases):
+            data = resign(bytearray(bad))
+            with self.subTest(case=index), self.written(data) as file:
+                with self.assertRaises(ptil.CodecError) as err:
+                    ptil.read_tile(file, 0, 0)
+                expected = (err.exception.category, err.exception.offset)
+                with self.assertRaises(ptil.CodecError) as err:
+                    ptil.Archive(file)
+                self.assertEqual((err.exception.category, err.exception.offset), expected)
+        bad = bytearray(frame)
+        bad[start+20] ^= 1
+        with self.written(bytes(bad)) as file:
+            with self.assertRaises(ptil.CodecError) as err:
+                ptil.Archive(file)
+            self.assertEqual(err.exception.category, 'index-sha256')
+
+    def test_reads_confined_to_index_and_requested_records(self):
+        image = matrix(33, 33, 3)
+        frame = bytearray(oracle.frame(image))
+        frame[33] ^= 1
+        positions = positions_of(frame)
+        with self.written(bytes(frame)) as file:
+            counter = CountingReader(file)
+            with ptil.Archive(counter) as archive:
+                self.assertEqual(counter.bytes, 20+76+(2*12+4*16))
+                counter.ranges.clear()
+                self.assertEqual(archive.read_tile(1, 1)[0], bytes(image[-1][-1]))
+                offset, span = positions[(1, 1)]
+                self.assertTrue(counter.ranges)
+                self.assertTrue(all(offset <= at and stop <= offset+span
+                                    for at, stop in counter.ranges))
+                with self.assertRaises(ptil.CodecError) as err:
+                    ptil.read_tile(file, 0, 0)
+                expected = (err.exception.category, err.exception.offset)
+                with self.assertRaises(ptil.CodecError) as err:
+                    archive.read_tile(0, 0)
+                self.assertEqual((err.exception.category, err.exception.offset), expected)
+                counter.ranges.clear()
+                self.assertEqual(archive.read_tile(1, 0)[0],
+                                 tile_pixels(pixels(image), 33, 33, 1, 0))
+                offset, span = positions[(1, 0)]
+                self.assertTrue(all(offset <= at and stop <= offset+span
+                                    for at, stop in counter.ranges))
+
+    def test_limits_chunk_deadline_and_short_reads(self):
+        tight = random.Random(5).randbytes(35*2*3)
+        out = io.BytesIO()
+        ptil.encode([tight[i:i+4096] for i in range(0, len(tight), 4096)], out, 35, 2, 'rgb8')
+        frame = out.getvalue()
+        with self.written(frame) as file:
+            with ptil.Archive(CountingReader(file, max_read=7)) as archive:
+                for x, y in [(0, 0), (1, 0), (0, 0)]:
+                    self.assertEqual(archive.read_tile(x, y)[0], tile_pixels(tight, 35, 2, x, y))
+        with self.written(frame) as file:
+            counter = CountingReader(file)
+            with ptil.Archive(counter, limits=ptil.Limits(chunk=16)) as archive:
+                self.assertEqual(archive.read_tile(0, 0)[0], tile_pixels(tight, 35, 2, 0, 0))
+            self.assertTrue(all(size <= 16 for size in counter.sizes))
+        with self.written(frame) as file:
+            with ptil.Archive(file) as archive:
+                archive.read_tile(0, 0)
+                with self.assertRaises(ptil.CodecError) as err:
+                    archive.read_tile(0, 0, end=time.monotonic()-1)
+                self.assertEqual(err.exception.category, 'deadline')
+                self.assertEqual(archive.read_tile(0, 0)[0], tile_pixels(tight, 35, 2, 0, 0))
+        with self.written(frame) as file:
+            with self.assertRaises(ptil.CodecError) as err:
+                ptil.Archive(file, end=time.monotonic()-1)
+            self.assertEqual(err.exception.category, 'deadline')
+        offset, span = positions_of(frame)[(1, 0)]
+        hole = (offset+13, offset+span)
+        with self.written(frame) as file:
+            with self.assertRaises(ptil.CodecError) as err:
+                ptil.read_tile(CountingReader(file, hole=hole), 1, 0)
+            expected = (err.exception.category, err.exception.offset)
+            self.assertEqual(expected, ('truncated', offset+13))
+        with self.written(frame) as file:
+            with ptil.Archive(CountingReader(file, hole=hole)) as archive:
+                with self.assertRaises(ptil.CodecError) as err:
+                    archive.read_tile(1, 0)
+                self.assertEqual((err.exception.category, err.exception.offset), expected)
+                self.assertEqual(archive.read_tile(0, 0)[0], tile_pixels(tight, 35, 2, 0, 0))
+        with self.written(frame) as file:
+            limits = ptil.Limits(payload=100)
+            with self.assertRaises(ptil.CodecError) as err:
+                ptil.read_tile(file, 0, 0, limits=limits)
+            expected = (err.exception.category, err.exception.offset)
+            with self.assertRaises(ptil.CodecError) as err:
+                ptil.Archive(file, limits=limits)
+            self.assertEqual((err.exception.category, err.exception.offset), expected)
+
+    def test_version_swap_isolation(self):
+        width, height = 40, 70
+        first = random.Random(2026120901).randbytes(width*height*3)
+        second = random.Random(2026120902).randbytes(width*height*3)
+        with tempfile.TemporaryDirectory() as temp:
+            target = Path(temp)/'image.ptil'
+            source = Path(temp)/'pixels.raw'
+
+            def publish(tight):
+                source.write_bytes(tight)
+                execute(SimpleNamespace(action='encode', input=str(source), output=str(target),
+                                        width=width, height=height, mode='rgb8', stride=None))
+
+            publish(first)
+            length = target.stat().st_size
+            with open(target, 'rb', buffering=0) as old_stream:
+                old = ptil.Archive(old_stream)
+                self.assertEqual(old.read_tile(0, 0)[0], tile_pixels(first, width, height, 0, 0))
+                publish(second)
+                self.assertEqual(target.stat().st_size, length)
+                with open(target, 'rb', buffering=0) as new_stream:
+                    new = ptil.Archive(new_stream)
+                    coords = [(x, y) for y in range(3) for x in range(2)]
+                    random.Random(99).shuffle(coords)
+                    for _ in range(2):
+                        for x, y in coords:
+                            self.assertEqual(old.read_tile(x, y)[0],
+                                             tile_pixels(first, width, height, x, y))
+                            self.assertEqual(new.read_tile(x, y)[0],
+                                             tile_pixels(second, width, height, x, y))
+                    new.close()
+                old.close()
+
+    def test_probe_read_budget(self):
+        tight = random.Random(314263).randbytes(148803)
+        out = io.BytesIO()
+        ptil.encode([tight[i:i+65536] for i in range(0, len(tight), 65536)], out, 257, 193, 'rgb8')
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)/'probe.ptil'
+            path.write_bytes(out.getvalue())
+            order = [(x, y) for y in range(7) for x in range(9)]
+            random.Random(314159).shuffle(order)
+            with open(path, 'rb', buffering=0) as stream:
+                counter = CountingReader(stream)
+                with ptil.Archive(counter) as archive:
+                    for x, y in order+[(0, 0)]*64:
+                        raw, summary = archive.read_tile(x, y)
+                        self.assertEqual(raw, tile_pixels(tight, 257, 193, x, y))
+                        self.assertEqual((summary['width'], summary['height']),
+                                         (min(32, 257-32*x), min(32, 193-32*y)))
+                        self.assertEqual(summary['verification'], 'index-and-tile')
+            self.assertLessEqual(counter.bytes, 350000)
 
 
 class CodecTests(unittest.TestCase):

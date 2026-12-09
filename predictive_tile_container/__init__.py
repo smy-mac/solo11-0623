@@ -557,3 +557,90 @@ def read_tile(reader, x, y, *, limits=DEFAULT, end=None):
     tick(end, offset+span)
     return raw, dict(x=x, y=y, width=spec[2], height=spec[3], mode=image.summary()['mode'],
                      verification='index-and-tile', bytes=len(raw), sha256=sha256(raw).hexdigest())
+
+
+class Archive:
+    """Reusable verified view of one stable container on a seekable regular-file reader.
+
+    The header, tail and directory are read and fully validated once at open, so
+    repeated read_tile calls only read the target record. Results, error
+    categories and offsets match read_tile on the same file, and a failed tile
+    never blocks later queries for intact tiles. Tile pixels are not cached:
+    every query re-reads the target record under the caller's limits, chunk
+    granularity and deadline. The caller keeps the file bytes stable for the
+    archive's lifetime and closes the reader; close() only drops the reference.
+    """
+    def __init__(self, reader, *, limits=DEFAULT, end=None):
+        end = deadline(limits, end)
+        info = os.fstat(reader.fileno())
+        require(stat.S_ISREG(info.st_mode) and reader.seekable(), 'tile-file')
+        size = info.st_size
+        require(size <= limits.frame, 'frame-limit', limits.frame)
+        require(size >= HEADER.size+TAIL, 'truncated', size)
+        self.reader = reader
+        self.limits = limits
+        header = self._read_at(0, HEADER.size, end)
+        image = parse_header(header, limits)
+        tail_at = size-TAIL
+        tail = self._read_at(tail_at, TAIL, end)
+        start, length = POSITION.unpack_from(tail)
+        require(HEADER.size <= start <= tail_at, 'footer-offset', tail_at)
+        require(length == image.directory_size and length == tail_at-start,
+                'footer-length', tail_at+8)
+        directory = self._read_at(start, length, end)
+        digest = sha256(header)
+        digest.update(directory)
+        digest.update(tail[:POSITION.size])
+        require(digest.digest() == tail[POSITION.size:POSITION.size+32],
+                'index-sha256', tail_at+POSITION.size)
+        check_directory(directory, image, start, limits, end)
+        positions = []
+        pos = 0
+        for _ in range(image.rows):
+            pos += GROUP.size
+            for _ in range(image.columns):
+                positions.append(ENTRY.unpack_from(directory, pos)[1:])
+                pos += ENTRY.size
+        self.image = image
+        self.positions = positions
+
+    def _read_at(self, offset, length, end):
+        tick(end, offset)
+        self.reader.seek(offset)
+        data = bytearray()
+        while len(data) < length:
+            requested = min(length-len(data), self.limits.chunk)
+            chunk = self.reader.read(requested)
+            tick(end, offset+len(data))
+            require(isinstance(chunk, bytes) and len(chunk) <= requested,
+                    'read-progress', offset+len(data))
+            require(chunk, 'truncated', offset+len(data))
+            data += chunk
+        return bytes(data)
+
+    def read_tile(self, x, y, *, end=None):
+        require(self.reader is not None, 'session-state')
+        end = deadline(self.limits, end)
+        image = self.image
+        require(type(x) is int and type(y) is int and 0 <= x < image.columns and
+                0 <= y < image.rows, 'tile-coordinate')
+        offset, span = self.positions[y*image.columns+x]
+        record = self._read_at(offset, RECORD.size, end)
+        spec = record_header(record, image, x, y, offset, self.limits)
+        require(RECORD.size+spec[1]+CRC.size == span, 'record-span', offset+9)
+        raw = decode_record(record, self._read_at(offset+RECORD.size, span-RECORD.size, end),
+                            spec, image.channels, offset)
+        tick(end, offset+span)
+        return raw, dict(x=x, y=y, width=spec[2], height=spec[3], mode=image.summary()['mode'],
+                         verification='index-and-tile', bytes=len(raw),
+                         sha256=sha256(raw).hexdigest())
+
+    def close(self):
+        self.reader = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+        return False

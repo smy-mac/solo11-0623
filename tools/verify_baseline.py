@@ -245,6 +245,151 @@ def run_round(folder, evidence):
     evidence.update(seconds=elapsed, throughput=12/elapsed, categories=categories)
 
 
+class CountingReader:
+    """Unbuffered-reader wrapper counting bytes actually returned by the archive."""
+    def __init__(self, stream):
+        self.stream = stream
+        self.bytes = 0
+        self.requests = 0
+
+    def seekable(self):
+        return self.stream.seekable()
+
+    def seek(self, offset):
+        return self.stream.seek(offset)
+
+    def fileno(self):
+        return self.stream.fileno()
+
+    def read(self, amount):
+        data = self.stream.read(amount)
+        self.bytes += len(data)
+        self.requests += 1
+        return data
+
+
+def tile_region(tight, x, y):
+    width, height = min(32, WIDTH-32*x), min(32, HEIGHT-32*y)
+    row, left = WIDTH*3, 32*x*3
+    return b''.join(tight[(32*y+line)*row+left:(32*y+line)*row+left+width*3]
+                    for line in range(height))
+
+
+def resign_container(data):
+    tail = len(data)-76
+    start, size = struct.unpack_from('<QI', data, tail)
+    data[tail+12:tail+44] = sha256(data[:20]+data[start:start+size]+data[tail:tail+12]).digest()
+    data[-32:] = sha256(data[:-32]).digest()
+    return data
+
+
+def expect_codec_error(action):
+    try:
+        action()
+    except codec.CodecError as exc:
+        return exc.category, exc.offset
+    raise RuntimeError('damaged container accepted')
+
+
+def archive_probe(folder, evidence):
+    """Reusable-archive checks: read budget, malformed continuation, version swap."""
+    folder.mkdir()
+    probe = evidence['archive_probe'] = dict(budget=350000, pixel_seed=314263,
+                                             shuffle_seed=SEED, width=WIDTH, height=HEIGHT)
+    columns, rows = (WIDTH+31)//32, (HEIGHT+31)//32
+    first = random.Random(314263).randbytes(WIDTH*HEIGHT*3)
+    second = random.Random(314264).randbytes(WIDTH*HEIGHT*3)
+    raw_path = folder/'archive.input'
+    frame_path = folder/'archive.ptil'
+
+    def publish(tight):
+        raw_path.write_bytes(tight)
+        return execute(SimpleNamespace(action='encode', input=str(raw_path), output=str(frame_path),
+                                       width=WIDTH, height=HEIGHT, mode='rgb8', stride=None))
+
+    publish(first)
+    probe['container_bytes'] = frame_path.stat().st_size
+    order = [(x, y) for y in range(rows) for x in range(columns)]
+    random.Random(SEED).shuffle(order)
+    queries = order+[(0, 0)]*64
+    probe['queries_per_round'] = len(queries)
+    rounds = []
+    for index in range(4):
+        with open(frame_path, 'rb', buffering=0) as stream:
+            counter = CountingReader(stream)
+            with codec.Archive(counter) as archive:
+                for x, y in queries:
+                    raw, summary = archive.read_tile(x, y)
+                    check(raw == tile_region(first, x, y), 'archive pixel mismatch')
+                    check((summary['width'], summary['height']) ==
+                          (min(32, WIDTH-32*x), min(32, HEIGHT-32*y)), 'archive edge mismatch')
+                    check(summary['verification'] == 'index-and-tile', 'archive scope mismatch')
+        rounds.append(dict(warmup=index == 0, bytes=counter.bytes, requests=counter.requests))
+    probe['rounds'] = rounds
+    timed = [item['bytes'] for item in rounds[1:]]
+    check(len(timed) == 3 and max(timed) <= probe['budget'], 'archive read budget exceeded')
+
+    pristine = frame_path.read_bytes()
+    start, = struct.unpack_from('<Q', pristine, len(pristine)-76)
+    tail_at = len(pristine)-76
+    group = 12+columns*16
+
+    def entry_at(x, y):
+        at = start+y*group+12+x*16
+        column, offset, span = struct.unpack_from('<IQI', pristine, at)
+        check(column == x, 'directory layout mismatch')
+        return offset, span
+
+    damaged = bytearray(pristine)
+    offset, _ = entry_at(5, 3)
+    damaged[offset+17] ^= 1
+    damaged_path = folder/'damaged.ptil'
+    damaged_path.write_bytes(bytes(damaged))
+    with open(damaged_path, 'rb', buffering=0) as stream:
+        expected = expect_codec_error(lambda: codec.read_tile(stream, 5, 3))
+    check(expected[0] == 'crc', 'damaged payload did not fail CRC')
+    with open(damaged_path, 'rb', buffering=0) as stream:
+        with codec.Archive(stream) as archive:
+            check(expect_codec_error(lambda: archive.read_tile(5, 3)) == expected,
+                  'archive tile error mismatch')
+            check(archive.read_tile(0, 0)[0] == tile_region(first, 0, 0),
+                  'archive did not recover after tile error')
+    probe['tile_error'] = dict(category=expected[0], offset=expected[1])
+
+    at = start+3*group+12+5*16
+    for category, field_at, form, value in [('directory-column', at, '<I', 6),
+                                            ('directory-offset', at+4, '<Q', 0),
+                                            ('directory-span', at+12, '<I', 2**32-1),
+                                            ('footer-offset', tail_at, '<Q', 2**40)]:
+        bad = bytearray(pristine)
+        struct.pack_into(form, bad, field_at, value)
+        path = folder/f'{category}.ptil'
+        path.write_bytes(bytes(resign_container(bad)))
+        with open(path, 'rb', buffering=0) as stream:
+            check(expect_codec_error(lambda: codec.Archive(stream))[0] == category,
+                  f'{category} not rejected at open')
+    probe['resigned_index_cases'] = 4
+
+    with open(frame_path, 'rb', buffering=0) as old_stream:
+        old = codec.Archive(old_stream)
+        check(old.read_tile(0, 0)[0] == tile_region(first, 0, 0), 'pre-swap pixel mismatch')
+        publish(second)
+        check(frame_path.stat().st_size == probe['container_bytes'], 'version lengths differ')
+        swapped = 0
+        with open(frame_path, 'rb', buffering=0) as new_stream:
+            new = codec.Archive(new_stream)
+            for x, y in queries:
+                check(old.read_tile(x, y)[0] == tile_region(first, x, y),
+                      'old handle crossed version')
+                check(new.read_tile(x, y)[0] == tile_region(second, x, y),
+                      'new handle missed version')
+                swapped += 2
+            new.close()
+        old.close()
+    probe['version_swap_queries'] = swapped
+    return max(timed)
+
+
 def timeout(*_):
     raise TimeoutError('600-second baseline deadline')
 
@@ -276,14 +421,20 @@ def main():
                 round_result = dict(warmup=index == 0)
                 evidence['rounds'].append(round_result)
                 run_round(folder, round_result)
+            archive_bytes = archive_probe(Path(temp)/'archive-probe', evidence)
         report['workload']['inputs'] = evidence['rounds'][0]['inputs']
         report['checks'].append(dict(name='concurrent mixed workload and independently checked pixels', passed=True))
+        report['checks'].extend(dict(name=name, passed=True) for name in
+                                ('archive requery reads stay within 350000-byte budget',
+                                 'archive continues after malformed tile and rejects resigned bad index',
+                                 'archive handles stay on their published version'))
         timed = evidence['rounds'][1:]
         rss = [worker['peak_rss_kib'] for item in timed for worker in item['workers']]
         check(len(rss) == 6 and all(math.isfinite(v) and v > 0 for v in rss), 'invalid worker RSS')
         evidence['rss_scope'] = 'wait4 ru_maxrss, maximum of six timed worker lifetimes, normalized KiB'
         measurements = [('throughput', statistics.median(item['throughput'] for item in timed), 'images/s'),
-                        ('peak_rss', max(rss), 'KiB')]
+                        ('peak_rss', max(rss), 'KiB'),
+                        ('archive_read_bytes', archive_bytes, 'bytes')]
         check(all(math.isfinite(v) and v > 0 for _, v, _ in measurements), 'invalid measurement')
         report['measurements'] = [dict(name=name, value=value, unit=unit) for name, value, unit in measurements]
     except Exception as exc:
