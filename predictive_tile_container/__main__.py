@@ -14,20 +14,21 @@ from unicodedata import normalize
 from time import monotonic
 
 from . import (CodecError, DEFAULT, Limits, chunks, deadline, decode, encode,
-               read_tile, require, tick, write_all)
+               read_tile, require, tick, update, write_all)
 
 
 def identity(info):
     return info.st_dev, info.st_ino
 
 
-def inspect_target(target, source):
+def inspect_target(target, sources):
     try:
         info = target.lstat()
     except FileNotFoundError:
         return
     require(stat.S_ISREG(info.st_mode), 'output-type')
-    require(identity(info) != identity(os.fstat(source.fileno())), 'same-file')
+    for source in sources:
+        require(identity(info) != identity(os.fstat(source.fileno())), 'same-file')
 
 
 def private(info, kind):
@@ -63,7 +64,7 @@ def test_barrier(end):
     require(readable and os.read(release, 1) == b'G', 'test-barrier')
 
 
-def publish(target, source, produce, validate, limits, end):
+def publish(target, sources, produce, validate, limits, end):
     target = Path(target)
     parent = target.parent.resolve(strict=True)
     target = parent/target.name
@@ -82,7 +83,7 @@ def publish(target, source, produce, validate, limits, end):
                 fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise CodecError('output-busy') from None
-            inspect_target(target, source)
+            inspect_target(target, sources)
             stage = parent/f'.ptil-v1-{stage_key}.stage'
             temp = recover(stage)
             try:
@@ -95,7 +96,7 @@ def publish(target, source, produce, validate, limits, end):
                     os.fsync(stream.fileno())
                 test_barrier(end)
                 tick(end)
-                inspect_target(target, source)
+                inspect_target(target, sources)
                 os.replace(temp, target)
             except BaseException:
                 temp.unlink(missing_ok=True)
@@ -151,8 +152,37 @@ def input_stream(path, end, regular=False):
             yield DeadlineReader(stream, end)
 
 
+@contextmanager
+def patch_stream(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        require(stat.S_ISREG(os.fstat(fd).st_mode), 'patch-file')
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, 'rb', buffering=0) as stream:
+        yield stream
+
+
+def execute_update(args, limits, end):
+    with input_stream(args.input, end) as source, patch_stream(args.patch) as patch:
+        def produce(output):
+            result = update(source, output, (args.x, args.y, args.width, args.height),
+                            patch, limits=limits, end=end)
+            result['staged_bytes'] = os.fstat(output.fileno()).st_size
+            return result
+
+        def validate(output, result):
+            decoded = decode(output, limits=limits, end=end)
+            require(all(result[key] == value for key, value in decoded.items()), 'staged-frame')
+
+        return publish(args.output, (source, patch), produce, validate, limits, end)
+
+
 def execute(args, limits=DEFAULT):
     end = deadline(limits, None)
+    if args.action == 'update':
+        return execute_update(args, limits, end)
     with input_stream(args.input, end, args.action == 'tile') as source:
         if args.action == 'verify':
             return dict(**decode(source, limits=limits, end=end), verification='full')
@@ -180,13 +210,13 @@ def execute(args, limits=DEFAULT):
                 digest.update(chunk)
             require(length == result['bytes'] and digest.hexdigest() == result['sha256'], 'staged-pixels')
 
-        return publish(args.output, source, produce, validate, limits, end)
+        return publish(args.output, (source,), produce, validate, limits, end)
 
 
 def main():
     parser = argparse.ArgumentParser(prog='python3 -B -m predictive_tile_container')
     actions = parser.add_subparsers(dest='action', required=True)
-    for action in ('encode', 'decode', 'verify', 'tile'):
+    for action in ('encode', 'decode', 'verify', 'tile', 'update'):
         command = actions.add_parser(action)
         command.add_argument('input')
         command.add_argument('--timeout', type=float, default=DEFAULT.seconds)
@@ -200,6 +230,12 @@ def main():
         if action == 'tile':
             command.add_argument('--x', type=int, required=True)
             command.add_argument('--y', type=int, required=True)
+        if action == 'update':
+            command.add_argument('--x', type=int, required=True)
+            command.add_argument('--y', type=int, required=True)
+            command.add_argument('--width', type=int, required=True)
+            command.add_argument('--height', type=int, required=True)
+            command.add_argument('--patch', required=True)
     args = parser.parse_args()
     try:
         result = execute(args, Limits(seconds=args.timeout))

@@ -63,6 +63,46 @@ class ShortWriter(io.BytesIO):
         return super().write(data[:3])
 
 
+RECT = (246, 190, 11, 3)
+PATCH = bytes((11+17*k) % 256 for k in range(99))
+RECT2 = (240, 188, 11, 3)
+PATCH2 = bytes((3+29*k) % 256 for k in range(99))
+
+
+def tight_overlay(tight, rect, patch, width, channels):
+    x, y, w, h = rect
+    result = bytearray(tight)
+    row = w*channels
+    for r in range(h):
+        at = ((y+r)*width+x)*channels
+        result[at:at+row] = patch[r*row:(r+1)*row]
+    return bytes(result)
+
+
+def tile_of(tight, tx, ty, width, height, channels):
+    w = min(32, width-32*tx)
+    h = min(32, height-32*ty)
+    row = width*channels
+    return b''.join(tight[(32*ty+r)*row+32*tx*channels:(32*ty+r)*row+(32*tx+w)*channels]
+                    for r in range(h))
+
+
+def tile_indices(rect, columns=9):
+    x, y, w, h = rect
+    return {ty*columns+tx for ty in range(y//32, (y+h-1)//32+1)
+            for tx in range(x//32, (x+w-1)//32+1)}
+
+
+def small_sample():
+    """257x193 all-zero RGB container with a third-party raw record at (2, 0)."""
+    tight = bytes(257*193*3)
+    out = io.BytesIO()
+    ptil.encode((tight[i:i+65536] for i in range(0, len(tight), 65536)), out, 257, 193, 'rgb8')
+    header, records = oracle.split(out.getvalue())
+    records[2] = oracle.raw_record(2, 0, bytes(32*32*3))
+    return oracle.assemble(header, records), tight
+
+
 class CodecTests(unittest.TestCase):
     def test_matrix_oracle_and_golden(self):
         self.assertEqual(encode([[(37,)]]), GOLDEN)
@@ -209,6 +249,127 @@ class CodecTests(unittest.TestCase):
             ptil.decode(io.BytesIO(frame))
 
 
+class UpdateTests(unittest.TestCase):
+    def test_library_update_and_record_preservation(self):
+        container, tight = small_sample()
+        expected = tight_overlay(tight, RECT, PATCH, 257, 3)
+        out = io.BytesIO()
+        result = ptil.update(io.BytesIO(container), out, RECT, io.BytesIO(PATCH))
+        product = out.getvalue()
+        self.assertEqual(result['sha256'], hashlib.sha256(expected).hexdigest())
+        self.assertEqual(result['frame_bytes'], len(product))
+        self.assertLessEqual(len(product), 8192)
+        self.assertEqual((result['tiles_updated'], result['tiles_copied']), (4, 59))
+        self.assertEqual(ptil.decode(io.BytesIO(product))['sha256'], result['sha256'])
+        sink = io.BytesIO()
+        ptil.decode(io.BytesIO(product), sink)
+        self.assertEqual(sink.getvalue(), expected)
+        _, before = oracle.split(container)
+        _, after = oracle.split(product)
+        self.assertEqual(len(before[2]), 13+32*32*3+4)  # third-party raw record
+        self.assertEqual({i for i in range(63) if before[i] != after[i]}, tile_indices(RECT))
+        self.assertEqual(after[2], before[2])
+        # second, partially overlapping update on the published product
+        expected2 = tight_overlay(expected, RECT2, PATCH2, 257, 3)
+        out2 = io.BytesIO()
+        result2 = ptil.update(io.BytesIO(product), out2, RECT2, io.BytesIO(PATCH2))
+        product2 = out2.getvalue()
+        self.assertLessEqual(len(product2), 8192)
+        self.assertEqual(result2['sha256'], hashlib.sha256(expected2).hexdigest())
+        sink2 = io.BytesIO()
+        ptil.decode(io.BytesIO(product2), sink2)
+        self.assertEqual(sink2.getvalue(), expected2)
+        _, third = oracle.split(product2)
+        self.assertEqual({i for i in range(63) if after[i] != third[i]}, tile_indices(RECT2))
+
+    def test_update_rejects_like_verify(self):
+        container, tight = small_sample()
+        variants = []
+        bad_tail = bytearray(container)
+        bad_tail[-32] ^= 1
+        variants.append(bytes(bad_tail))  # whole-container digest
+        bad_crc = bytearray(container)
+        bad_crc[59] ^= 1
+        variants.append(bytes(bad_crc))  # CRC of a tile the patch would fully cover
+        overlap = bytearray(container)  # directory with overlapping intervals, resigned
+        start = 20+sum(len(record) for record in oracle.split(container)[1])
+        struct.pack_into('<Q', overlap, start+12+16+4, 20)
+        variants.append(bytes(resign(overlap)))
+        for index, variant in enumerate(variants):
+            with self.subTest(variant=index):
+                with self.assertRaises(ptil.CodecError) as reference:
+                    ptil.decode(io.BytesIO(variant))
+                with self.assertRaises(ptil.CodecError) as err:
+                    ptil.update(io.BytesIO(variant), io.BytesIO(), (0, 0, 32, 32),
+                                io.BytesIO(bytes(32*32*3)))
+                self.assertEqual((err.exception.category, err.exception.offset),
+                                 (reference.exception.category, reference.exception.offset))
+
+    def test_update_rectangle_and_patch_errors(self):
+        container, tight = small_sample()
+        for rect in [(-1, 0, 1, 1), (0, -1, 1, 1), (0, 0, 0, 1), (0, 0, 1, 0),
+                     (0, 0, 258, 1), (0, 0, 1, 194), (250, 190, 11, 3), (246, 191, 11, 3),
+                     '12', (0, 0, 1), (0, 0, 1, '1')]:
+            with self.subTest(rect=rect):
+                with self.assertRaises(ptil.CodecError) as err:
+                    ptil.update(io.BytesIO(container), io.BytesIO(), rect, io.BytesIO(PATCH))
+                self.assertEqual(err.exception.category, 'rectangle')
+        with self.assertRaises(ptil.CodecError) as err:
+            ptil.update(io.BytesIO(container), io.BytesIO(), RECT, io.BytesIO(PATCH[:-1]))
+        self.assertEqual((err.exception.category, err.exception.offset), ('patch-truncated', 98))
+        with self.assertRaises(ptil.CodecError) as err:
+            ptil.update(io.BytesIO(container), io.BytesIO(), RECT, io.BytesIO(PATCH+b'!'))
+        self.assertEqual((err.exception.category, err.exception.offset), ('patch-trailing', 99))
+
+    def test_update_frame_limit(self):
+        container, tight = small_sample()
+        out = io.BytesIO()
+        ptil.update(io.BytesIO(container), out, RECT, io.BytesIO(PATCH))
+        limits = ptil.Limits(frame=len(out.getvalue())-1)
+        self.assertLessEqual(len(container), limits.frame)
+        with self.assertRaises(ptil.CodecError) as err:
+            ptil.update(io.BytesIO(container), io.BytesIO(), RECT, io.BytesIO(PATCH),
+                        limits=limits)
+        self.assertEqual(err.exception.category, 'frame-limit')
+
+    def test_update_mixed_content_image(self):
+        image = matrix(70, 50, 3)
+        container = encode(image)
+        rect = (30, 20, 25, 18)
+        patch = bytes((i*37+11) % 256 for i in range(rect[2]*rect[3]*3))
+        expected = tight_overlay(pixels(image), rect, patch, 70, 3)
+        out = io.BytesIO()
+        result = ptil.update(io.BytesIO(container), out, rect, io.BytesIO(patch))
+        product = out.getvalue()
+        self.assertEqual(result['sha256'], hashlib.sha256(expected).hexdigest())
+        self.assertGreater(len(product), len(container))  # records grew
+        sink = io.BytesIO()
+        self.assertEqual(ptil.decode(io.BytesIO(product), sink)['sha256'], result['sha256'])
+        self.assertEqual(sink.getvalue(), expected)
+        _, before = oracle.split(container)
+        _, after = oracle.split(product)
+        self.assertEqual({i for i in range(6) if before[i] != after[i]},
+                         tile_indices(rect, columns=3))
+        with tempfile.TemporaryFile() as file:
+            file.write(product)
+            file.flush()
+            raw, summary = ptil.read_tile(file, 1, 1)
+            self.assertEqual(raw, tile_of(expected, 1, 1, 70, 50, 3))
+            file.seek(0)
+            raw, _ = ptil.read_tile(file, 2, 1)  # unmodified tile after grown records
+            self.assertEqual(raw, tile_of(expected, 2, 1, 70, 50, 3))
+        # overlapping second update on the published product
+        rect2 = (40, 30, 20, 12)
+        patch2 = bytes((i*53+7) % 256 for i in range(rect2[2]*rect2[3]*3))
+        expected2 = tight_overlay(expected, rect2, patch2, 70, 3)
+        out2 = io.BytesIO()
+        result2 = ptil.update(io.BytesIO(product), out2, rect2, io.BytesIO(patch2))
+        self.assertEqual(result2['sha256'], hashlib.sha256(expected2).hexdigest())
+        _, third = oracle.split(out2.getvalue())
+        self.assertEqual({i for i in range(6) if after[i] != third[i]},
+                         tile_indices(rect2, columns=3))
+
+
 class CLITests(unittest.TestCase):
     def invoke(self, args, **kwargs):
         return subprocess.run(COMMAND+list(map(str, args)), capture_output=True, timeout=15, **kwargs)
@@ -311,6 +472,164 @@ class CLITests(unittest.TestCase):
             old = output.read_bytes()
             self.assertEqual(self.invoke(['decode', damaged, '--output', output]).returncode, 1)
             self.assertEqual(output.read_bytes(), old)
+
+    def test_update_publish_kill_and_restart(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            container, tight = small_sample()
+            expected = tight_overlay(tight, RECT, PATCH, 257, 3)
+            original, patch_file, output = root/'original.ptil', root/'patch.bin', root/'out.ptil'
+            original.write_bytes(container)
+            patch_file.write_bytes(PATCH)
+            output.write_bytes(b'old published data')
+            args = ['update', original, '--x', 246, '--y', 190, '--width', 11, '--height', 3,
+                    '--patch', patch_file, '--output', output]
+            rr, rw = os.pipe()
+            gr, gw = os.pipe()
+            env = dict(os.environ, PTIL_TEST_BARRIER='1', PTIL_TEST_READY_FD=str(rw),
+                       PTIL_TEST_RELEASE_FD=str(gr))
+            try:
+                with subprocess.Popen(COMMAND+list(map(str, args)), env=env, pass_fds=(rw, gr),
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                    try:
+                        self.assertTrue(select.select([rr], [], [], 10)[0])
+                        self.assertEqual(os.read(rr, 1), b'R')
+                        other = self.invoke(args)
+                        self.assertEqual(json.loads(other.stderr)['error'], 'output-busy')
+                        staged = list(root.glob('*.stage/unpublished'))
+                        self.assertEqual(len(staged), 1)
+                        peak = staged[0].stat().st_size
+                        self.assertLessEqual(peak, 8192)
+                        others = [p for p in root.rglob('*') if p.is_file()
+                                  and p not in (original, patch_file, output, staged[0])
+                                  and not p.name.endswith('.lock')]
+                        self.assertEqual(others, [])
+                        if os.path.isdir('/proc'):
+                            links = [os.readlink(f'/proc/{proc.pid}/fd/{fd}')
+                                     for fd in os.listdir(f'/proc/{proc.pid}/fd')]
+                            self.assertFalse(any('(deleted)' in link and str(root) in link
+                                                 for link in links))
+                        os.kill(proc.pid, signal.SIGKILL)
+                        stdout, stderr = proc.communicate(timeout=5)
+                        self.assertEqual(proc.returncode, -signal.SIGKILL, (stdout, stderr))
+                        print(json.dumps(dict(command=list(map(str, args)), pid=proc.pid,
+                                              exit=proc.returncode, staged_peak=peak,
+                                              competing_stderr=other.stderr.decode())))
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+            finally:
+                for fd in (rr, rw, gr, gw):
+                    os.close(fd)
+            self.assertEqual(output.read_bytes(), b'old published data')
+            self.assertEqual(len(list(root.glob('*.stage/unpublished'))), 1)
+            retry = self.invoke(args)
+            self.assertEqual(retry.returncode, 0, retry.stderr)
+            summary = json.loads(retry.stdout)
+            print(json.dumps(dict(command=list(map(str, args)), exit=retry.returncode,
+                                  stdout=retry.stdout.decode(), stderr=retry.stderr.decode())))
+            self.assertEqual(summary['staged_bytes'], peak)
+            self.assertEqual(summary['sha256'], hashlib.sha256(expected).hexdigest())
+            self.assertEqual((summary['tiles_updated'], summary['tiles_copied']), (4, 59))
+            self.assertFalse(list(root.glob('*.stage')))
+            self.assertEqual(self.invoke(['verify', output]).returncode, 0)
+            raw = root/'raw'
+            self.assertEqual(self.invoke(['decode', output, '--output', raw]).returncode, 0)
+            self.assertEqual(raw.read_bytes(), expected)
+            for tx, ty in [(7, 5), (8, 5), (7, 6), (8, 6), (5, 6)]:
+                tile_out = root/f'tile-{tx}-{ty}'
+                result = self.invoke(['tile', output, '--x', tx, '--y', ty, '--output', tile_out])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(tile_out.read_bytes(), tile_of(expected, tx, ty, 257, 193, 3))
+            original_tile = root/'tile-original'
+            self.assertEqual(self.invoke(['tile', original, '--x', 5, '--y', 6,
+                                          '--output', original_tile]).returncode, 0)
+            self.assertEqual((root/'tile-5-6').read_bytes(), original_tile.read_bytes())
+            _, before = oracle.split(container)
+            _, after = oracle.split(output.read_bytes())
+            self.assertEqual({i for i in range(63) if before[i] != after[i]}, tile_indices(RECT))
+            patch2 = root/'patch2.bin'
+            patch2.write_bytes(PATCH2)
+            output2 = root/'out2.ptil'
+            again = self.invoke(['update', output, '--x', 240, '--y', 188, '--width', 11,
+                                 '--height', 3, '--patch', patch2, '--output', output2])
+            self.assertEqual(again.returncode, 0, again.stderr)
+            expected2 = tight_overlay(expected, RECT2, PATCH2, 257, 3)
+            raw2 = root/'raw2'
+            self.assertEqual(self.invoke(['decode', output2, '--output', raw2]).returncode, 0)
+            self.assertEqual(raw2.read_bytes(), expected2)
+            _, third = oracle.split(output2.read_bytes())
+            self.assertEqual({i for i in range(63) if after[i] != third[i]}, tile_indices(RECT2))
+
+    def test_update_rejections(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            container, tight = small_sample()
+            original, patch_file, output = root/'original.ptil', root/'patch.bin', root/'out.ptil'
+            original.write_bytes(container)
+            patch_file.write_bytes(PATCH)
+            variants = []
+            bad_tail = bytearray(container)
+            bad_tail[-32] ^= 1
+            variants.append(bytes(bad_tail))
+            bad_crc = bytearray(container)
+            bad_crc[59] ^= 1
+            variants.append(bytes(bad_crc))
+            overlap = bytearray(container)
+            start = 20+sum(len(record) for record in oracle.split(container)[1])
+            struct.pack_into('<Q', overlap, start+12+16+4, 20)
+            variants.append(bytes(resign(overlap)))
+            for index, variant in enumerate(variants):
+                with self.subTest(variant=index):
+                    corrupted = root/f'corrupt{index}'
+                    corrupted.write_bytes(variant)
+                    reference = self.invoke(['verify', corrupted])
+                    self.assertEqual(reference.returncode, 1)
+                    rejected = self.invoke(['update', corrupted, '--x', 246, '--y', 190,
+                                            '--width', 11, '--height', 3, '--patch', patch_file,
+                                            '--output', output])
+                    self.assertEqual(rejected.returncode, 1)
+                    self.assertEqual(json.loads(rejected.stderr), json.loads(reference.stderr))
+                    self.assertFalse(output.exists())
+            covered = root/'covered'
+            covered.write_bytes(bytes(bad_crc))
+            full_patch = root/'patch32.bin'
+            full_patch.write_bytes(bytes(32*32*3))
+            rejected = self.invoke(['update', covered, '--x', 0, '--y', 0, '--width', 32,
+                                    '--height', 32, '--patch', full_patch, '--output', output])
+            self.assertEqual(json.loads(rejected.stderr)['error'], 'crc')
+            self.assertFalse(output.exists())
+            short = root/'short.bin'
+            short.write_bytes(PATCH[:-1])
+            err = json.loads(self.invoke(['update', original, '--x', 246, '--y', 190, '--width',
+                                          11, '--height', 3, '--patch', short,
+                                          '--output', output]).stderr)
+            self.assertEqual(err, {'error': 'patch-truncated', 'offset': 98})
+            long = root/'long.bin'
+            long.write_bytes(PATCH+b'!')
+            err = json.loads(self.invoke(['update', original, '--x', 246, '--y', 190, '--width',
+                                          11, '--height', 3, '--patch', long,
+                                          '--output', output]).stderr)
+            self.assertEqual(err, {'error': 'patch-trailing', 'offset': 99})
+            for x, y, w, h in [(-1, 0, 1, 1), (0, 0, 0, 1), (250, 190, 11, 3), (246, 191, 11, 3)]:
+                with self.subTest(rect=(x, y, w, h)):
+                    err = json.loads(self.invoke(['update', original, '--x', x, '--y', y,
+                                                  '--width', w, '--height', h, '--patch',
+                                                  patch_file, '--output', output]).stderr)
+                    self.assertEqual(err['error'], 'rectangle')
+            err = json.loads(self.invoke(['update', original, '--x', 246, '--y', 190, '--width',
+                                          11, '--height', 3, '--patch', root,
+                                          '--output', output]).stderr)
+            self.assertEqual(err['error'], 'patch-file')
+            err = json.loads(self.invoke(['update', original, '--x', 246, '--y', 190, '--width',
+                                          11, '--height', 3, '--patch', patch_file,
+                                          '--output', original]).stderr)
+            self.assertEqual(err['error'], 'same-file')
+            err = json.loads(self.invoke(['update', original, '--x', 246, '--y', 190, '--width',
+                                          11, '--height', 3, '--patch', patch_file,
+                                          '--output', patch_file]).stderr)
+            self.assertEqual(err['error'], 'same-file')
+            self.assertFalse(output.exists())
 
 
 if __name__ == '__main__':

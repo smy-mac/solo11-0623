@@ -1,6 +1,7 @@
 """Predictive tile container v1 streaming codec."""
 from dataclasses import dataclass, fields
 from hashlib import sha256
+import io
 import os
 import stat
 from struct import Struct
@@ -557,3 +558,109 @@ def read_tile(reader, x, y, *, limits=DEFAULT, end=None):
     tick(end, offset+span)
     return raw, dict(x=x, y=y, width=spec[2], height=spec[3], mode=image.summary()['mode'],
                      verification='index-and-tile', bytes=len(raw), sha256=sha256(raw).hexdigest())
+
+
+def update(reader, writer, rectangle, patch, *, limits=DEFAULT, end=None):
+    """Apply a pixel patch to a fully verified container and write a new one.
+
+    The original container from `reader` must pass the same full
+    verification as `decode`; any failure propagates with the same category
+    and offset. `rectangle` is (x, y, width, height) in zero-based pixels
+    with positive width and height, fully inside the image. `patch` is a
+    binary reader holding exactly width*height*channels bytes in tight
+    top-to-bottom row order. Records of tiles outside the rectangle are
+    copied byte for byte; records intersecting it are decoded, overlaid and
+    re-encoded. Single read and write requests stay within limits.chunk.
+    Returns the new canonical summary plus frame_bytes and tile counts.
+    """
+    end = deadline(limits, end)
+    data = bytearray()
+    for chunk in chunks(reader, limits, end):
+        data += chunk
+        if len(data) > limits.frame:
+            break
+    sink = io.BytesIO()
+    decode(io.BytesIO(data), sink, limits=limits, end=end)
+    image = parse_header(bytes(data[:HEADER.size]), limits)
+    require(type(rectangle) in (tuple, list) and len(rectangle) == 4, 'rectangle')
+    x, y, width, height = rectangle
+    require(all(type(value) is int for value in (x, y, width, height)) and
+            0 <= x and 0 <= y and 0 < width and 0 < height and
+            x+width <= image.width and y+height <= image.height, 'rectangle')
+    channels = image.channels
+    need = width*height*channels
+    content = bytearray()
+    while len(content) < need:
+        tick(end, len(content))
+        request = min(limits.chunk, need-len(content))
+        part = patch.read(request)
+        require(isinstance(part, bytes) and len(part) <= request, 'read-progress', len(content))
+        require(part, 'patch-truncated', len(content))
+        content += part
+    extra = patch.read(1)
+    require(isinstance(extra, bytes), 'read-progress', need)
+    require(not extra, 'patch-trailing', need)
+    pixels = bytearray(sink.getvalue())
+    for line in range(height):
+        tick(end)
+        at = ((y+line)*image.width+x)*channels
+        pixels[at:at+width*channels] = content[line*width*channels:(line+1)*width*channels]
+    header = bytes(data[:HEADER.size])
+    tx0, tx1 = x//32, (x+width-1)//32
+    ty0, ty1 = y//32, (y+height-1)//32
+    frame = sha256()
+    written = 0
+
+    def emit(part):
+        nonlocal written
+        require(written+len(part) <= limits.frame, 'frame-limit', written)
+        write_all(writer, part, limits, end)
+        written += len(part)
+        frame.update(part)
+
+    emit(header)
+    positions = []
+    updated = 0
+    source = HEADER.size
+    for ty in range(image.rows):
+        for tx in range(image.columns):
+            tick(end)
+            record = bytes(data[source:source+RECORD.size])
+            length = RECORD.unpack(record)[3]
+            span = RECORD.size+length+CRC.size
+            if tx0 <= tx <= tx1 and ty0 <= ty <= ty1:
+                spec = record_header(record, image, tx, ty, source, limits)
+                raw = bytearray(decode_record(record, bytes(data[source+RECORD.size:source+span]),
+                                              spec, channels, source))
+                tw, th = spec[2], spec[3]
+                left, top = tx*32, ty*32
+                ix0, iy0 = max(x, left), max(y, top)
+                ix1, iy1 = min(x+width, left+tw), min(y+height, top+th)
+                for line in range(iy0, iy1):
+                    at = ((line-top)*tw+(ix0-left))*channels
+                    start = ((line-y)*width+(ix0-x))*channels
+                    raw[at:at+(ix1-ix0)*channels] = content[start:start+(ix1-ix0)*channels]
+                raw = bytes(raw)
+                tag, payload = compress(raw, tw*channels, channels, end)
+                require(len(payload) <= limits.payload, 'payload-limit', written+9)
+                record = RECORD.pack(tx, ty, tag, len(payload))
+                part = record+payload+CRC.pack(crc32(raw, crc32(payload, crc32(record))))
+                updated += 1
+            else:
+                part = bytes(data[source:source+span])
+            remaining = image.count-len(positions)-1
+            require(written+len(part)+remaining*(RECORD.size+CRC.size+1) +
+                    image.directory_size+TAIL <= limits.frame, 'frame-limit', written+9)
+            positions.append((written, len(part)))
+            emit(part)
+            source += span
+    directory = directory_bytes(image, positions, end)
+    position = POSITION.pack(written, len(directory))
+    index = sha256(header)
+    index.update(directory)
+    index.update(position)
+    for part in (directory, position, index.digest()):
+        emit(part)
+    emit(frame.digest())
+    return dict(**image.summary(), bytes=len(pixels), sha256=sha256(pixels).hexdigest(),
+                frame_bytes=written, tiles_updated=updated, tiles_copied=image.count-updated)
