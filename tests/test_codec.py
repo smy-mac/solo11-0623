@@ -120,7 +120,7 @@ class CodecTests(unittest.TestCase):
 
     def test_bad_header_and_integrity(self):
         for at, value, kind, error_at in [(0, 0, 'magic', 0), (4, 2, 'version', 4),
-                (5, 2, 'pixel-mode', 5), (6, 1, 'reserved', 6), (11, 255, 'width', 8),
+                (5, 4, 'pixel-mode', 5), (6, 1, 'reserved', 6), (11, 255, 'width', 8),
                 (15, 255, 'height', 12), (16, 2, 'tile-count', 16), (28, 255, 'predictor', 28),
                 (29, 255, 'payload-length', 29), (33, 255, 'crc', 34)]:
             bad = bytearray(GOLDEN)

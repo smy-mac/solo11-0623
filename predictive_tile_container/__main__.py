@@ -195,7 +195,7 @@ def main():
         if action == 'encode':
             command.add_argument('--width', type=int, required=True)
             command.add_argument('--height', type=int, required=True)
-            command.add_argument('--mode', choices=('gray8', 'rgb8'), required=True)
+            command.add_argument('--mode', choices=('gray8', 'gray16', 'rgb8'), required=True)
             command.add_argument('--stride', type=int)
         if action == 'tile':
             command.add_argument('--x', type=int, required=True)

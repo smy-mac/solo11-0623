@@ -15,6 +15,13 @@ POSITION = Struct('<QI')
 CRC = Struct('<I')
 TAIL = POSITION.size + 64
 
+# Pixel modes keyed by the public mode name.  The header pixel-mode byte is the
+# wire code and equals the number of bytes per pixel for every supported mode:
+# gray8 -> 1, gray16 (unsigned little-endian) -> 2, interleaved rgb8 -> 3.
+MODE_BYTES = {'gray8': 1, 'gray16': 2, 'rgb8': 3}
+GRAY16_HEADER = 2
+PLANE_MODE = 5
+
 
 class CodecError(ValueError):
     def __init__(self, category, offset=None):
@@ -54,6 +61,8 @@ DEFAULT = Limits()
 
 @dataclass(frozen=True)
 class Image:
+    # Bytes per canonical pixel (also the header pixel-mode code):
+    # gray8=1, gray16 little-endian=2, interleaved rgb8=3.
     width: int
     height: int
     channels: int
@@ -79,7 +88,8 @@ class Image:
 
     def summary(self):
         return dict(width=self.width, height=self.height,
-                    mode={1: 'gray8', 3: 'rgb8'}[self.channels], tiles=self.count)
+                    mode={1: 'gray8', 2: 'gray16', 3: 'rgb8'}[self.channels],
+                    tiles=self.count)
 
 
 def deadline(limits, end):
@@ -92,7 +102,8 @@ def tick(end, offset=None):
 
 
 def geometry(w, h, c, limits, offset=None):
-    require(type(c) is int and c in (1, 3), 'pixel-mode', None if offset is None else 5)
+    require(type(c) is int and c in MODE_BYTES.values(), 'pixel-mode',
+            None if offset is None else 5)
     require(type(w) is int and 0 < w <= limits.width, 'width', offset)
     require(type(h) is int and 0 < h <= limits.height, 'height', None if offset is None else 12)
     require(w*h*c <= limits.expanded, 'expanded-limit', offset)
@@ -152,16 +163,105 @@ def compress(raw, row, channels, end):
     return best
 
 
+def best_plane(plane, width, end):
+    """Best 8-bit coding of one byte plane: selector 0 is tight raw bytes,
+    selectors 1..4 are the same zero/left/up/Paeth residual packet streams."""
+    best_choice, best_data = 0, plane
+    for choice in range(1, 5):
+        tick(end)
+        residual = plane if choice == 1 else bytes(
+            (v-prediction(choice, plane, i, width, 1)) & 255
+            for i, v in enumerate(plane))
+        data = packets(residual)
+        if len(data) < len(best_data):
+            best_choice, best_data = choice, data
+    return best_choice, best_data
+
+
+def compress_gray16_planes(raw, w, h, end):
+    """Record mode 5 payload: two selector bytes followed by the independently
+    coded low and high byte planes of the little-endian sample stream."""
+    low_choice, low_payload = best_plane(raw[0::2], w, end)
+    high_choice, high_payload = best_plane(raw[1::2], w, end)
+    return bytes((low_choice, high_choice)) + low_payload + high_payload
+
+
+def compress_tile(raw, w, h, channels, end):
+    best_mode, best_payload = compress(raw, w*channels, channels, end)
+    if channels == GRAY16_HEADER:
+        plane_payload = compress_gray16_planes(raw, w, h, end)
+        if len(plane_payload) < len(best_payload):
+            return PLANE_MODE, plane_payload
+    return best_mode, best_payload
+
+
 def record_header(data, image, x, y, offset, limits):
     tx, ty, mode, length = RECORD.unpack(data)
     require(tx == x, 'tile-x', offset)
     require(ty == y, 'tile-y', offset+4)
-    require(mode <= 4, 'predictor', offset+8)
+    require(mode <= PLANE_MODE, 'predictor', offset+8)
     w, h = image.shape(x, y)
     size = w*h*image.channels
-    require(0 < length <= min(limits.payload, 3*size), 'payload-length', offset+9)
+    # Mode 5 carries two selector bytes in addition to two plane streams,
+    # each of which may expand to at most three bytes per plane byte.
+    extra = 2 if mode == PLANE_MODE else 0
+    require(0 < length <= min(limits.payload, 3*size + extra), 'payload-length', offset+9)
     require(mode != 0 or length == size, 'raw-length', offset+9)
+    require(mode != PLANE_MODE or image.channels == GRAY16_HEADER,
+            'predictor', offset+8)
     return mode, length, w, h
+
+
+def decode_plane(payload, pos, choice, target, width, base, length):
+    """Decode one selector-coded byte plane of exactly target bytes.
+
+    Offsets are file-zero-based: base is the first payload byte of the record.
+    """
+    if choice == 0:
+        require(pos + target <= length, 'packet-truncated', base + length)
+        return bytes(payload[pos:pos+target]), pos + target
+    plane = bytearray(target)
+    out = 0
+    previous_tag = None
+    previous_length = 0
+    p = pos
+    while out < target:
+        require(p < length, 'tile-incomplete', base + length)
+        tag = payload[p]
+        require(tag in (0, 1), 'packet-tag', base+p)
+        require(p+1 < length, 'packet-truncated', base+length)
+        count = payload[p+1]
+        require(0 < count <= target-out, 'packet-length', base+p+1)
+        require(tag != previous_tag or previous_length == 255, 'packet-split', base+p)
+        previous_tag, previous_length = tag, count
+        p += 2
+        if tag:
+            require(p+count <= length, 'packet-truncated', base+length)
+            for j in range(count):
+                require(payload[p+j] != 0, 'literal-zero', base+p+j)
+            plane[out:out+count] = payload[p:p+count]
+            p += count
+        out += count
+    if choice != 1:
+        for i in range(target):
+            plane[i] = (plane[i]+prediction(choice, plane, i, width, 1)) & 255
+    return bytes(plane), p
+
+
+def decode_gray16_record(payload, length, w, h, base):
+    """Mode 5: two selector bytes then low/high planes; reassemble LE samples."""
+    require(length >= 2, 'packet-truncated', base+length)
+    low_choice, high_choice = payload[0], payload[1]
+    require(low_choice <= 4, 'predictor', base)
+    require(high_choice <= 4, 'predictor', base+1)
+    target = w*h
+    low, pos = decode_plane(payload, 2, low_choice, target, w, base, length)
+    high, pos = decode_plane(payload, pos, high_choice, target, w, base, length)
+    require(pos == length, 'payload-trailing', base+pos)
+    raw = bytearray(2*target)
+    raw[0::2] = low
+    raw[1::2] = high
+    return bytes(raw)
 
 
 def decode_record(header, body, spec, channels, offset):
@@ -170,6 +270,8 @@ def decode_record(header, body, spec, channels, offset):
     base = offset + RECORD.size
     if mode == 0:
         raw = payload
+    elif mode == PLANE_MODE:
+        raw = decode_gray16_record(payload, length, w, h, base)
     else:
         size = w*h*channels
         raw = bytearray(size)
@@ -229,7 +331,9 @@ def check_directory(data, image, start, limits, end, observed=None, target=None)
             require(offset == next_offset, 'directory-offset', start+pos+4)
             w, h = image.shape(x, y)
             overhead = RECORD.size+CRC.size
-            require(overhead < span <= overhead + min(limits.payload, 3*w*h*image.channels)
+            # +2 covers the mode-5 plane selector bytes; record_header applies
+            # the mode-specific authoritative bound once the record is parsed.
+            require(overhead < span <= overhead + min(limits.payload, 3*w*h*image.channels + 2)
                     and span <= start-offset, 'directory-span', start+pos+12)
             if observed is not None:
                 require((offset, span) == observed[y*image.columns+x],
@@ -443,7 +547,7 @@ class ChunkSource:
 
 def encode(source, writer, width, height, mode, stride=None, *, limits=DEFAULT, end=None):
     end = deadline(limits, end)
-    channels = {'gray8': 1, 'rgb8': 3}.get(mode)
+    channels = MODE_BYTES.get(mode)
     image = geometry(width, height, channels, limits)
     row = width*channels
     stride = row if stride is None else stride
@@ -476,7 +580,7 @@ def encode(source, writer, width, height, mode, stride=None, *, limits=DEFAULT, 
             w = image.shape(x, y)[0]
             left = x*32*channels
             raw = b''.join(strip[i*row+left:i*row+left+w*channels] for i in range(h))
-            tag, payload = compress(raw, w*channels, channels, end)
+            tag, payload = compress_tile(raw, w, h, channels, end)
             require(len(payload) <= limits.payload, 'payload-limit', offset+9)
             record = RECORD.pack(x, y, tag, len(payload))
             check = CRC.pack(crc32(raw, crc32(payload, crc32(record))))
@@ -520,7 +624,10 @@ def read_tile(reader, x, y, *, limits=DEFAULT, end=None):
     require(size <= limits.frame, 'frame-limit', limits.frame)
     require(size >= HEADER.size+TAIL, 'truncated', size)
 
+    total_read = 0
+
     def at(offset, length):
+        nonlocal total_read
         tick(end, offset)
         reader.seek(offset)
         data = bytearray()
@@ -532,6 +639,7 @@ def read_tile(reader, x, y, *, limits=DEFAULT, end=None):
                     'read-progress', offset+len(data))
             require(chunk, 'truncated', offset+len(data))
             data += chunk
+            total_read += len(chunk)
         return bytes(data)
 
     header = at(0, HEADER.size)
@@ -556,4 +664,5 @@ def read_tile(reader, x, y, *, limits=DEFAULT, end=None):
     raw = decode_record(record, at(offset+RECORD.size, span-RECORD.size), spec, image.channels, offset)
     tick(end, offset+span)
     return raw, dict(x=x, y=y, width=spec[2], height=spec[3], mode=image.summary()['mode'],
-                     verification='index-and-tile', bytes=len(raw), sha256=sha256(raw).hexdigest())
+                     verification='index-and-tile', bytes=len(raw),
+                     read_bytes=total_read, sha256=sha256(raw).hexdigest())
