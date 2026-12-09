@@ -14,7 +14,7 @@ from unicodedata import normalize
 from time import monotonic
 
 from . import (CodecError, DEFAULT, Limits, chunks, deadline, decode, encode,
-               read_tile, require, tick, write_all)
+               export_crop, read_tile, require, tick, write_all)
 
 
 def identity(info):
@@ -153,24 +153,35 @@ def input_stream(path, end, regular=False):
 
 def execute(args, limits=DEFAULT):
     end = deadline(limits, None)
-    with input_stream(args.input, end, args.action == 'tile') as source:
-        if args.action == 'verify':
+    action = {'cut': 'crop', 'extract': 'crop'}.get(args.action, args.action)
+    with input_stream(args.input, end, action in ('tile', 'crop')) as source:
+        if action == 'verify':
             return dict(**decode(source, limits=limits, end=end), verification='full')
 
         def produce(output):
-            if args.action == 'encode':
+            if action == 'encode':
                 return encode(chunks(source, limits, end), output, args.width, args.height,
                               args.mode, args.stride, limits=limits, end=end)
-            if args.action == 'decode':
+            if action == 'decode':
                 return dict(**decode(source, output, limits=limits, end=end), verification='full')
+            if action == 'crop':
+                encoded, source_report = export_crop(
+                    source, output, args.x, args.y, args.width, args.height,
+                    limits=limits, end=end)
+                return dict(**encoded, source_verification=source_report)
             raw, result = read_tile(source, args.x, args.y, limits=limits, end=end)
             write_all(output, raw, limits, end)
             return result
 
         def validate(output, result):
-            if args.action == 'encode':
+            if action == 'encode':
                 decoded = decode(output, limits=limits, end=end)
                 require(all(result[key] == value for key, value in decoded.items()), 'staged-frame')
+                return
+            if action == 'crop':
+                decoded = decode(output, limits=limits, end=end)
+                require(all(result[key] == value for key, value in decoded.items()), 'staged-frame')
+                result['crop_verification'] = 'full'
                 return
             digest = sha256()
             length = 0
@@ -200,6 +211,14 @@ def main():
         if action == 'tile':
             command.add_argument('--x', type=int, required=True)
             command.add_argument('--y', type=int, required=True)
+    crop = actions.add_parser('crop', aliases=('cut', 'extract'))
+    crop.add_argument('input')
+    crop.add_argument('--timeout', type=float, default=DEFAULT.seconds)
+    crop.add_argument('--output', required=True)
+    crop.add_argument('--x', type=int, required=True, help='zero-based left pixel')
+    crop.add_argument('--y', type=int, required=True, help='zero-based top pixel')
+    crop.add_argument('--width', type=int, required=True, help='positive crop width in pixels')
+    crop.add_argument('--height', type=int, required=True, help='positive crop height in pixels')
     args = parser.parse_args()
     try:
         result = execute(args, Limits(seconds=args.timeout))

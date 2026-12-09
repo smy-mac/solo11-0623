@@ -512,14 +512,8 @@ def decode(reader, writer=None, *, limits=DEFAULT, end=None):
         session._release()
 
 
-def read_tile(reader, x, y, *, limits=DEFAULT, end=None):
-    end = deadline(limits, end)
-    info = os.fstat(reader.fileno())
-    require(stat.S_ISREG(info.st_mode) and reader.seekable(), 'tile-file')
-    size = info.st_size
-    require(size <= limits.frame, 'frame-limit', limits.frame)
-    require(size >= HEADER.size+TAIL, 'truncated', size)
-
+def make_at(reader, limits, end):
+    """Chunked absolute-range reader; every request is at most limits.chunk."""
     def at(offset, length):
         tick(end, offset)
         reader.seek(offset)
@@ -533,27 +527,188 @@ def read_tile(reader, x, y, *, limits=DEFAULT, end=None):
             require(chunk, 'truncated', offset+len(data))
             data += chunk
         return bytes(data)
+    return at
 
-    header = at(0, HEADER.size)
-    image = parse_header(header, limits)
-    require(type(x) is int and type(y) is int and 0 <= x < image.columns and
-            0 <= y < image.rows, 'tile-coordinate')
+
+def local_file_size(reader, limits):
+    info = os.fstat(reader.fileno())
+    require(stat.S_ISREG(info.st_mode) and reader.seekable(), 'tile-file')
+    size = info.st_size
+    require(size <= limits.frame, 'frame-limit', limits.frame)
+    require(size >= HEADER.size+TAIL, 'truncated', size)
+    return size
+
+
+def verify_index(header, image, size, at, limits, end):
+    """Validate the fixed tail, index digest and the complete directory.
+
+    Returns ``(directory_offset, directory, entries)`` where entries are
+    ``(tx, ty, offset, span)`` in canonical row-major tile order.  The
+    full directory is scanned, so overlapping or out-of-bounds entries are
+    rejected even when the caller only needs one rectangle or tile.
+    """
     tail_at = size-TAIL
     tail = at(tail_at, TAIL)
     start, length = POSITION.unpack_from(tail)
     require(HEADER.size <= start <= tail_at, 'footer-offset', tail_at)
-    require(length == image.directory_size and length == tail_at-start, 'footer-length', tail_at+8)
+    require(length == image.directory_size and length == tail_at-start,
+            'footer-length', tail_at+8)
     directory = at(start, length)
     digest = sha256(header)
     digest.update(directory)
     digest.update(tail[:POSITION.size])
     require(digest.digest() == tail[POSITION.size:POSITION.size+32],
             'index-sha256', tail_at+POSITION.size)
-    offset, span = check_directory(directory, image, start, limits, end, target=(x, y))
+    check_directory(directory, image, start, limits, end)
+    entries = []
+    pos = 0
+    for ty in range(image.rows):
+        pos += GROUP.size
+        for tx in range(image.columns):
+            column, offset, span = ENTRY.unpack_from(directory, pos)
+            entries.append((tx, ty, offset, span))
+            pos += ENTRY.size
+    return start, directory, entries
+
+
+def read_tile(reader, x, y, *, limits=DEFAULT, end=None):
+    end = deadline(limits, end)
+    size = local_file_size(reader, limits)
+    at = make_at(reader, limits, end)
+    header = at(0, HEADER.size)
+    image = parse_header(header, limits)
+    require(type(x) is int and type(y) is int and 0 <= x < image.columns and
+            0 <= y < image.rows, 'tile-coordinate')
+    _start, _directory, entries = verify_index(header, image, size, at, limits, end)
+    for tx, ty, offset, span in entries:
+        if tx == x and ty == y:
+            break
+    else:  # pragma: no cover - geometry above guarantees the entry exists
+        raise CodecError('tile-coordinate')
     record = at(offset, RECORD.size)
     spec = record_header(record, image, x, y, offset, limits)
     require(RECORD.size+spec[1]+CRC.size == span, 'record-span', offset+9)
-    raw = decode_record(record, at(offset+RECORD.size, span-RECORD.size), spec, image.channels, offset)
+    raw = decode_record(record, at(offset+RECORD.size, span-RECORD.size),
+                        spec, image.channels, offset)
     tick(end, offset+span)
     return raw, dict(x=x, y=y, width=spec[2], height=spec[3], mode=image.summary()['mode'],
                      verification='index-and-tile', bytes=len(raw), sha256=sha256(raw).hexdigest())
+
+
+def validate_crop_rect(image, x, y, width, height):
+    require(type(x) is int and type(y) is int and
+            type(width) is int and type(height) is int, 'crop-rectangle')
+    require(x >= 0 and y >= 0, 'crop-origin')
+    require(width > 0 and height > 0, 'crop-size')
+    require(x+width <= image.width and y+height <= image.height, 'crop-bounds')
+
+
+def crop_tiles(entries, image, rect):
+    """Intersect source tile records with the crop rectangle (pixel bounds)."""
+    x, y, width, height = rect
+    selected = []
+    for tx, ty, offset, span in entries:
+        bx, by = tx*32, ty*32
+        bw, bh = image.shape(tx, ty)
+        if x < bx+bw and x+width > bx and y < by+bh and y+height > by:
+            selected.append((tx, ty, offset, span, bx, by, bw, bh))
+    return selected
+
+
+def crop_row_chunks(image, rect, selected, at, limits, end, report):
+    """Yield tight crop scanlines in top-to-bottom order.
+
+    Source tile rows are processed in directory order; at most one source
+    tile-row band (``<= 32`` crop rows) of assembled output lines is held
+    at once, plus one decoded block.  Working memory therefore scales with
+    crop width and channels, not with crop height.  Every intersecting
+    record is read whole and fully decoded/CRC-checked before its fragments
+    are copied, including pixels outside the rectangle.
+    """
+    x, y, width, height = rect
+    channels = image.channels
+    row_bytes = width*channels
+    produced = 0
+    i = 0
+    while i < len(selected):
+        ty = selected[i][1]
+        group = []
+        while i < len(selected) and selected[i][1] == ty:
+            group.append(selected[i])
+            i += 1
+        by = ty*32
+        band_height = group[0][7]
+        sy0 = max(y, by)
+        sy1 = min(y+height, by+band_height)
+        row0 = sy0-y
+        row1 = sy1-y
+        buffers = [bytearray(row_bytes) for _ in range(row0, row1)]
+        for tx, _ty, offset, span, bx, _by, bw, _bh in group:
+            tick(end, offset)
+            record = at(offset, RECORD.size)
+            spec = record_header(record, image, tx, ty, offset, limits)
+            require(RECORD.size+spec[1]+CRC.size == span, 'record-span', offset+9)
+            body = at(offset+RECORD.size, span-RECORD.size)
+            raw = decode_record(record, body, spec, channels, offset)
+            tick(end, offset+span)
+            report['checked_tiles'] += 1
+            sx0 = max(x, bx)
+            sx1 = min(x+width, bx+bw)
+            ix0, ix1 = sx0-bx, sx1-bx
+            dx0 = sx0-x
+            fragment = ix1-ix0
+            for iy in range(sy1-sy0):
+                source_row = sy0+iy
+                within = source_row-by
+                crop_row = source_row-y
+                buffer = buffers[crop_row-row0]
+                start = within*bw*channels + ix0*channels
+                piece = raw[start:start+fragment*channels]
+                destination = dx0*channels
+                buffer[destination:destination+fragment*channels] = piece
+        for index, crop_row in enumerate(range(row0, row1)):
+            require(crop_row == produced, 'crop-order')
+            row_data = bytes(buffers[index])
+            for start in range(0, len(row_data), limits.chunk):
+                yield row_data[start:start + limits.chunk]
+            produced += 1
+    require(produced == height, 'crop-incomplete')
+
+
+def export_crop(reader, writer, x, y, width, height, *, limits=DEFAULT, end=None):
+    """Locally verify a stable PTIL v1 source and publish a rectangle crop.
+
+    Reads only the fixed header, fixed tail, the complete directory and the
+    complete records of tiles intersecting the rectangle.  The extracted
+    tight pixels are encoded as a fresh PTIL v1 container into ``writer``.
+    Returns ``(encode_summary, source_report)``; the caller is responsible
+    for full verification of the staged crop before commit.
+    """
+    end = deadline(limits, end)
+    size = local_file_size(reader, limits)
+    raw_at = make_at(reader, limits, end)
+    report = dict(verification='index-and-intersecting-tiles', scope='source-local',
+                  source_width=0, source_height=0, source_mode=None,
+                  crop_x=x, crop_y=y, crop_width=width, crop_height=height,
+                  intersecting_tiles=0, checked_tiles=0, read_bytes=0)
+
+    def at(offset, length):
+        data = raw_at(offset, length)
+        report['read_bytes'] += len(data)
+        return data
+
+    header = at(0, HEADER.size)
+    image = parse_header(header, limits)
+    report['source_width'] = image.width
+    report['source_height'] = image.height
+    report['source_mode'] = image.summary()['mode']
+    validate_crop_rect(image, x, y, width, height)
+    _start, _directory, entries = verify_index(header, image, size, at, limits, end)
+    selected = crop_tiles(entries, image, (x, y, width, height))
+    report['intersecting_tiles'] = len(selected)
+    require(selected, 'crop-intersection')
+    rows = crop_row_chunks(image, (x, y, width, height), selected, at, limits, end, report)
+    mode = {1: 'gray8', 3: 'rgb8'}[image.channels]
+    summary = encode(rows, writer, width, height, mode, None, limits=limits, end=end)
+    require(report['checked_tiles'] == len(selected), 'crop-verify-scope')
+    return summary, report
